@@ -1,0 +1,20 @@
+[project]
+name = "gameboy-pcm-tools"
+version = "0.1.0"
+description = "Audio conversion tools for the Game Boy wave-channel PCM experiment"
+requires-python = ">=3.11"
+dependencies = [
+    "av>=14",
+    "numpy>=2.0",
+    "scipy>=1.14",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["."]
+testpaths = ["tests"]

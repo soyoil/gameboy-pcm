@@ -1,213 +1,205 @@
-include "hardware.inc/hardware.inc"
+INCLUDE "hardware.inc/hardware.inc"
+INCLUDE "build/pcm.inc"
 
-section "Int", rom0[$50]
+DEF PCM_ROM_START EQU $4000
+DEF PCM_ROM_END EQU $8000
+DEF PCM_PERIOD EQU $700
+DEF PCM_TIMER_RELOAD EQU $F0
+
+STATIC_ASSERT PCM_SAMPLE_RATE == 8192, "main.asm expects 8192 Hz PCM"
+STATIC_ASSERT PCM_DATA_SIZE > 0, "PCM data must not be empty"
+STATIC_ASSERT PCM_DATA_SIZE % 16 == 0, "PCM data must contain whole Wave RAM blocks"
+STATIC_ASSERT PCM_BANK_COUNT >= 1, "at least one PCM bank is required"
+STATIC_ASSERT PCM_BANK_COUNT <= $1FF, "PCM data exceeds the MBC5 ROM limit"
+STATIC_ASSERT PCM_LAST_BANK == PCM_BANK_COUNT
+STATIC_ASSERT PCM_LAST_BANK_BYTES >= 16
+STATIC_ASSERT PCM_LAST_BANK_BYTES <= $4000
+STATIC_ASSERT PCM_LAST_BANK_BYTES % 16 == 0
+STATIC_ASSERT PCM_DATA_SIZE == \
+    (PCM_BANK_COUNT - 1) * $4000 + PCM_LAST_BANK_BYTES
+STATIC_ASSERT PCM_END_ADDRESS == PCM_ROM_START + PCM_LAST_BANK_BYTES
+
+
+SECTION "Timer interrupt", ROM0[$50]
     jp WriteSamples
-    reti
-; end section "Int"
 
-section "Header", rom0[$100]
+
+SECTION "Header", ROM0[$100]
     nop
     jp EntryPoint
     NINTENDO_LOGO
     ds $150 - @, 0
-; end section "Header"
 
+
+SECTION "Main", ROM0[$150]
 EntryPoint:
+    di
+    ld sp, $DFFF
 
-WaitVBlank:
-    ld a, [rLY]
+    ; LCDが動作中ならVBlankを待ってから停止する。
+    ldh a, [rLCDC]
+    bit 7, a
+    jr z, .lcdOff
+.waitVBlank
+    ldh a, [rLY]
     cp 144
-    jp c, WaitVBlank
-
-    ; LCD の電源を切る
+    jr c, .waitVBlank
     xor a
-    ld [rLCDC], a
+    ldh [rLCDC], a
+.lcdOff
 
-    ; 一応サウンドの電源を入れておく
-    ld a, $80
-    ld [rNR52], a
+    ; MBC5のROMX窓へ最初のPCMバンクを明示的に割り当てる。
+    ; DEはD=バンク番号上位、E=バンク番号下位として保持する。
+    ld de, 1
+    xor a
+    ld [$3000], a
+    inc a
+    ld [$2000], a
 
-    ; 音量を最大にしておく
-    ld a, $ff
-    ld [rNR50], a
+    ; APUを初期化する。VINは接続せず、左右を最大音量にする。
+    ld a, AUDENA_ON
+    ldh [rAUDENA], a
+    ld a, %0111_0111
+    ldh [rAUDVOL], a
+    xor a
+    ldh [rAUDTERM], a
 
-    ; 波形メモリ音源以外を無効化
-    ld a, %0100_0100
-    ld [rNR51], a
+    ; CH3: 8192 samples/s、100%出力、長さカウンタ無効。
+    ldh [rAUD3ENA], a
+    ld a, AUD3LEVEL_100
+    ldh [rAUD3LEVEL], a
+    ld a, LOW(PCM_PERIOD)
+    ldh [rAUD3LOW], a
+    ld a, HIGH(PCM_PERIOD)
+    ldh [rAUD3HIGH], a
 
-    ; 各種音源をキーオフ
+    ; 最初の32サンプルを先読みしてからCH3を開始する。
+    ld bc, DataStart
+    call TransferSamples
+    ld a, AUD3ENA_ON
+    ldh [rAUD3ENA], a
+    ld a, AUDHIGH_RESTART | HIGH(PCM_PERIOD)
+    ldh [rAUD3HIGH], a
+    ld a, AUDTERM_3_LEFT | AUDTERM_3_RIGHT
+    ldh [rAUDTERM], a
 
-    ; 波形メモリチャンネルの設定
-    ld a, %10000000
-    ld [rNR30], a ; マスターON
-    ; NR31 don't care
-    ld a, %0010_0000
-    ld [rNR32], a ; 音量100%
-
-    ; 周波数設定
-    ; 目標とする周波数: 8192Hz（4096Bytes/sec）
-    ; 計算式: 2097152 / (2048 - x) 
-    ;   -> x = 1792 = %111_0000_0000
-    ld a, %0000_0000
-    ld [rNR33], a
-    ld a, %00000_111
-    ld [rNR34], a
-    ld a, %10000_111
-    ldh [rNR34], a
-
-    ld bc, DataStart ; 読み込み元
-
-    ; CPUは4194304Hz
-    ; 1秒間に256回サンプルを書き換えなければならない
-    ; ちょうど16384サイクルに1回サンプルを書き換えるとよい
-
-    ; タイマーセット
-    ; 4096Hz / 16 = 256Hz
-    ld a, $f0
+    ; 4096 Hz / (256 - $F0) = 256 Hz。
+    ; DIVを揃えてからタイマーを開始し、最初のブロックを約1/256秒再生する。
+    xor a
+    ldh [rDIV], a
+    ld a, PCM_TIMER_RELOAD
     ldh [rTMA], a
     ldh [rTIMA], a
-    ld a, %00000_100
-    ld [rTAC], a
-
-    ; 割り込みセット
-    ld a, %00000_100
-    ld [rIE], a
-
-    ; 現在のバンク
-    ld d, $01
-
-    ld a, %0100_0100
-    ld [rNR51], a
     xor a
-    ldh [rNR12], a
-    ldh [rNR22], a
+    ldh [rIF], a
+    ld a, IEF_TIMER
+    ld [rIE], a
+    ld a, TACF_START | TACF_4KHZ
+    ldh [rTAC], a
     ei
 
-Loop:
+.loop
     halt
     nop
-    jr Loop
+    jr .loop
 
-; 450
+
+; 現在のWave RAMブロックを再生し終えたタイミングで呼ばれる。
+; BC: 次に読み込むPCMデータ。DE: 現在ROMXに選択されているMBC5バンク。
 WriteSamples:
-    ; OFF
-    xor a ; 4サイクル
-    ldh [rNR30], a ; 16サイクル
-
-    call TransferSamples ; 406
-
-    ; ON
-    ld a, $FF; 8
-    ldh [rNR30], a ; 16
-    ld a, $87
-    ldh [rNR34], a
-
-    ; bc レジスタが $8000 に到達したかどうか調べる
-    ld a, $80
-    cp a, b
-    jp nz, .end
-    
-    ; もし到達していればバンクを切り替えて bc をリセット
-    inc d
-    ld h, $20
-    ld [hl], d
-    ld bc, $4000
-
-    ; 最終バンクに到達していたら処理終了
-    ld a, 24
-    cp a, d
-    jp nz, .end
-    xor a
-    ld [rNR52], a
-    di
-    halt
-    stop 
-    stop 
-    stop
-
-.end
-    reti
-; end function WriteSamples
-
-; function TransferSamples
-; bc レジスタの指すアドレスにある16バイトのサンプルを波形メモリデータ領域にコピーする
-; 所要サイクル数はcall/retのオーバヘッドを含めて406サイクル
-; この関数を呼ぶ前に必ずキーオフすること
-; a, hl レジスタは破壊される
-; bc レジスタはサンプルの終端+1を指す
-TransferSamples:
-    ld hl, $ff30 ; 12サイクル
-    ;ld bc, SampleStart ; 12サイクル
-rept 16 ; あわせて384サイクル
-    ld a, [bc] ; 8サイクル
-    ld [hli], a ; 8サイクル
-    inc bc ; 8サイクル
-endr
-    ret ; 4サイクル
-; end function TransferSamples
-
-; function Memcpy
-; 全てのレジスタの内容は破壊される
-; @param de: src
-; @param hl: dst
-; @param bc: length
-Memcpy:
-    ld a, [de]
-    ld [hli], a
-    inc de
-    dec bc
+    ; 最終ブロックは前回の割り込みでロード済みなので、次の割り込みで停止する。
+    ld a, d
+    cp HIGH(PCM_LAST_BANK)
+    jr nz, .loadNextBlock
+    ld a, e
+    cp LOW(PCM_LAST_BANK)
+    jr nz, .loadNextBlock
     ld a, b
-    or a, c
-    jp nz, Memcpy
+    cp HIGH(PCM_END_ADDRESS)
+    jr nz, .loadNextBlock
+    ld a, c
+    cp LOW(PCM_END_ADDRESS)
+    jp z, FinishPlayback
+
+.loadNextBlock
+    ; 動作中のWave RAMは機種ごとにアクセス制約があるため、CH3を停止して書き換える。
+    xor a
+    ldh [rAUD3ENA], a
+    call TransferSamples
+    ld a, AUD3ENA_ON
+    ldh [rAUD3ENA], a
+    ld a, AUDHIGH_RESTART | HIGH(PCM_PERIOD)
+    ldh [rAUD3HIGH], a
+
+    ; ROMXの末尾まで読み終えたら、最終バンク以外では次のバンクを選択する。
+    ld a, b
+    cp HIGH(PCM_ROM_END)
+    jr nz, .done
+    ld a, d
+    cp HIGH(PCM_LAST_BANK)
+    jr nz, .selectNextBank
+    ld a, e
+    cp LOW(PCM_LAST_BANK)
+    jr z, .done
+
+.selectNextBank
+    inc e
+    jr nz, .writeBank
+    inc d
+.writeBank
+    ld a, d
+    ld [$3000], a
+    ld a, e
+    ld [$2000], a
+    ld bc, PCM_ROM_START
+
+.done
+    reti
+
+
+FinishPlayback:
+    di
+    xor a
+    ldh [rTAC], a
+    ld [rIE], a
+    ldh [rAUDTERM], a
+    ldh [rAUD3ENA], a
+    ldh [rAUDENA], a
+    ldh [rIF], a
+.halt
+    halt
+    jr .halt
+
+
+; BCの指す16バイトをWave RAMへ転送し、BCを16進める。
+; AとHLを破壊する。呼び出し側は先にCH3を停止すること。
+; call/retを含め436 T-cycle。
+TransferSamples:
+    ld hl, $FF30
+    REPT 16
+        ld a, [bc]
+        ld [hli], a
+        inc bc
+    ENDR
     ret
-; end function Memcpy
 
-section "Data1", romx, bank[1]
+
+FOR PCM_BANK_INDEX, 1, PCM_BANK_COUNT + 1
+    SECTION "PCM bank {d:PCM_BANK_INDEX}", ROMX[PCM_ROM_START], \
+        BANK[PCM_BANK_INDEX]
+
+    IF PCM_BANK_INDEX == 1
 DataStart:
-    incbin "bank1.bin"
-DataEnd:
+    ENDC
 
-section "Data2", romx, bank[2]
-    incbin "bank2.bin"
-section "Data3", romx, bank[3]
-    incbin "bank3.bin"
-section "Data4", romx, bank[4]
-    incbin "bank4.bin"
-section "Data5", romx, bank[5]
-    incbin "bank5.bin"
-section "Data6", romx, bank[6]
-    incbin "bank6.bin"
-section "Data7", romx, bank[7]
-    incbin "bank7.bin"
-section "Data8", romx, bank[8]
-    incbin "bank8.bin"
-section "Data9", romx, bank[9]
-    incbin "bank9.bin"
-section "Data10", romx, bank[10]
-    incbin "bank10.bin"
-section "Data11", romx, bank[11]
-    incbin "bank11.bin"
-section "Data12", romx, bank[12]
-    incbin "bank12.bin"
-section "Data13", romx, bank[13]
-    incbin "bank13.bin"
-section "Data14", romx, bank[14]
-    incbin "bank14.bin"
-section "Data15", romx, bank[15]
-    incbin "bank15.bin"
-section "Data16", romx, bank[16]
-    incbin "bank16.bin"
-section "Data17", romx, bank[17]
-    incbin "bank17.bin"
-section "Data18", romx, bank[18]
-    incbin "bank18.bin"
-section "Data19", romx, bank[19]
-    incbin "bank19.bin"
-section "Data20", romx, bank[20]
-    incbin "bank20.bin"
-section "Data21", romx, bank[21]
-    incbin "bank21.bin"
-section "Data22", romx, bank[22]
-    incbin "bank22.bin"
-section "Data23", romx, bank[23]
-    incbin "bank23.bin"
+    IF PCM_BANK_INDEX == PCM_BANK_COUNT
+        INCBIN PCM_DATA_FILE, \
+            (PCM_BANK_INDEX - 1) * $4000, PCM_LAST_BANK_BYTES
+DataEnd:
+    ELSE
+        INCBIN PCM_DATA_FILE, (PCM_BANK_INDEX - 1) * $4000, $4000
+    ENDC
+ENDR
+
+ASSERT DataStart == PCM_ROM_START
+ASSERT BANK(DataStart) == 1
